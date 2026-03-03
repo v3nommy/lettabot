@@ -23,6 +23,7 @@ import {
   hasInlineConfig,
   isDockerServerMode,
   serverModeLabel,
+  wasLoadedFromFleetConfig,
 } from './config/index.js';
 import { isLettaApiUrl } from './utils/server.js';
 import { getCronDataDir, getDataDir, getWorkingDir, hasRailwayVolume, resolveWorkingDirPath } from './utils/paths.js';
@@ -192,10 +193,13 @@ No config file found. Searched locations:
   2. LETTABOT_CONFIG env var (file path)
   3. ./lettabot.yaml (project-local - recommended for local dev)
   4. ./lettabot.yml
-  5. ~/.lettabot/config.yaml (user global)
-  6. ~/.lettabot/config.yml
+  5. ./agents.yml (fleet config from lettactl)
+  6. ./agents.yaml
+  7. ~/.lettabot/config.yaml (user global)
+  8. ~/.lettabot/config.yml
 
-Run "lettabot onboard" to create a config, or set LETTABOT_CONFIG_YAML for cloud deploys.
+Run "lettabot onboard" to create a config, set LETTABOT_CONFIG_YAML for cloud deploys,
+or use an agents.yml from lettactl with a lettabot: section.
 Encode your config: base64 < lettabot.yaml | tr -d '\\n'
 `);
   process.exit(1);
@@ -609,6 +613,7 @@ async function main() {
       heartbeatConversation: agentConfig.conversations?.heartbeat || 'last-active',
       conversationOverrides: agentConfig.conversations?.perChannel,
       maxSessions: agentConfig.conversations?.maxSessions,
+      reuseSession: agentConfig.conversations?.reuseSession,
       redaction: agentConfig.security?.redaction,
       cronStorePath,
       skills: {
@@ -642,8 +647,9 @@ async function main() {
       }
     }
 
-    // Container deploy: discover by name under an inter-process lock to avoid startup races.
-    if (!initialStatus.agentId && isContainerDeploy) {
+    // Discover by name under an inter-process lock to avoid startup races.
+    // Fleet configs rely on pre-created agents from lettactl apply.
+    if (!initialStatus.agentId && (isContainerDeploy || wasLoadedFromFleetConfig())) {
       try {
         await withDiscoveryLock(agentConfig.name, async () => {
           // Re-read status after lock acquisition in case another instance already set it.
@@ -703,7 +709,7 @@ async function main() {
     const heartbeatConfig = agentConfig.features?.heartbeat;
     const heartbeatService = new HeartbeatService(bot, {
       enabled: heartbeatConfig?.enabled ?? false,
-      intervalMinutes: heartbeatConfig?.intervalMin ?? 30,
+      intervalMinutes: heartbeatConfig?.intervalMin ?? 240,
       skipRecentUserMinutes: heartbeatConfig?.skipRecentUserMin ?? globalConfig.heartbeatSkipRecentUserMin,
       agentKey: agentConfig.name,
       prompt: heartbeatConfig?.prompt || process.env.HEARTBEAT_PROMPT,
@@ -744,7 +750,12 @@ async function main() {
           ?? (agentConfig.integrations?.google?.pollIntervalSec
             ? agentConfig.integrations.google.pollIntervalSec * 1000
             : 60000),
-        gmail: { enabled: gmailEnabled, accounts: gmailAccounts },
+        gmail: {
+          enabled: gmailEnabled,
+          accounts: gmailAccounts,
+          prompt: agentConfig.polling?.gmail?.prompt,
+          promptFile: agentConfig.polling?.gmail?.promptFile,
+        },
       };
     })();
     
@@ -792,7 +803,7 @@ async function main() {
       channels: status.channels,
       features: {
         cron: cfg?.features?.cron ?? globalConfig.cronEnabled,
-        heartbeatIntervalMin: hbCfg?.enabled ? (hbCfg.intervalMin ?? 30) : undefined,
+        heartbeatIntervalMin: hbCfg?.enabled ? (hbCfg.intervalMin ?? 240) : undefined,
       },
     };
   });
